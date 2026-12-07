@@ -1,12 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
 import { Resend } from 'resend'
 import { z } from 'zod'
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-)
+import { sendLeadToCrm, enrichCrmLead } from '@/lib/crm'
 
 const resend = new Resend(process.env.RESEND_API_KEY)
 
@@ -21,15 +16,27 @@ const schema = z.object({
   utm_source: z.string().max(100).optional(),
   utm_medium: z.string().max(100).optional(),
   utm_campaign: z.string().max(100).optional(),
+  utm_content: z.string().max(200).optional(),
+  utm_term: z.string().max(200).optional(),
+  fbclid: z.string().max(500).optional(),
+  gclid: z.string().max(500).optional(),
+  landing_page: z.string().max(500).optional(),
+  referrer: z.string().max(500).optional(),
 })
 
+// PATCH = enriquecimento do lead já criado: Instagram (opcional) e/ou qualificação (opcional)
 const patchSchema = z.object({
   whatsapp: z.string().min(10).max(20),
-  faturamento_answer: z.string(),
-  dor_answer: z.string(),
-  momento_answer: z.string(),
-  qualification_score: z.number().int().min(0).max(100),
-  qualification_tier: z.enum(['FRIO', 'MORNO', 'QUENTE', 'PRONTO']),
+  nome: z.string().max(100).optional(),
+  instagram: z.string().max(50).optional(),
+  instagram_followers: z.number().int().min(0).optional(),
+  instagram_verified: z.boolean().optional(),
+  faturamento_answer: z.string().optional(),
+  dor_answer: z.string().optional(),
+  momento_answer: z.string().optional(),
+  qualification_score: z.number().int().min(0).max(100).optional(),
+  qualification_tier: z.enum(['FRIO', 'MORNO', 'QUENTE', 'PRONTO']).optional(),
+  recommended_plan: z.string().max(10).optional(),
 })
 
 const TIER_COLOR: Record<string, string> = {
@@ -46,7 +53,7 @@ const TIER_LABEL: Record<string, string> = {
   FRIO:   '⚪ Frio',
 }
 
-function buildEmailHtml(data: z.infer<typeof schema>): string {
+function buildEmailHtml(data: z.infer<typeof schema>, crmError?: string): string {
   const now = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' })
   const whatsappLink = `https://wa.me/55${data.whatsapp.replace(/\D/g, '')}`
 
@@ -86,6 +93,7 @@ function buildEmailHtml(data: z.infer<typeof schema>): string {
         <tr><td style="background:#111827;border-radius:0;padding:28px 32px 20px">
           <p style="margin:0 0 4px;font-size:12px;color:#6b7280;text-transform:uppercase;letter-spacing:2px;font-weight:700">LOAD+</p>
           <h1 style="margin:0;font-size:22px;font-weight:800;color:#f9fafb">Novo lead recebido 🚀</h1>
+          ${crmError ? `<p style="margin:12px 0 0;padding:10px 12px;border-radius:8px;background:#7f1d1d;color:#fecaca;font-size:13px">⚠️ Não entrou no SuperCRM (${crmError}). Cadastre manualmente.</p>` : ''}
         </td></tr>
 
         <!-- Tabela de dados -->
@@ -115,34 +123,35 @@ function buildEmailHtml(data: z.infer<typeof schema>): string {
 }
 
 export async function POST(req: NextRequest) {
+  let data: z.infer<typeof schema>
   try {
-    const body = await req.json()
-    const data = schema.parse(body)
-
-    const { error } = await supabase.from('leads').insert([data])
-
-    if (error) {
-      return NextResponse.json({ error: 'Erro ao salvar lead.' }, { status: 500 })
-    }
-
-    const notifyEmail = process.env.NOTIFY_EMAIL
-    const resendApiKey = process.env.RESEND_API_KEY
-    if (notifyEmail && resendApiKey) {
-      resend.emails.send({
-        from: process.env.RESEND_FROM_EMAIL ?? 'onboarding@resend.dev',
-        to: notifyEmail,
-        subject: `🚀 Novo lead: ${data.nome} (${data.ddd}) — LOAD+`,
-        html: buildEmailHtml(data),
-      }).catch(() => {})
-    }
-
-    return NextResponse.json({ success: true })
+    data = schema.parse(await req.json())
   } catch {
     return NextResponse.json({ error: 'Dados inválidos.' }, { status: 400 })
   }
+
+  const whatsapp = data.whatsapp.replace(/\D/g, '')
+  const crm = await sendLeadToCrm({ ...data, whatsapp })
+  if (!crm.ok) console.error('[capture-lead] CRM falhou:', crm.error)
+
+  // Quem avisa lead novo é o CRM. E-mail aqui é só rede de segurança quando o CRM falha.
+  if (crm.ok) return NextResponse.json({ success: true, crm: true })
+  const notifyEmail = process.env.NOTIFY_EMAIL
+  if (notifyEmail && process.env.RESEND_API_KEY) {
+    await resend.emails.send({
+      from: process.env.RESEND_FROM_EMAIL ?? 'onboarding@resend.dev',
+      to: notifyEmail,
+      subject: `⚠️ Novo lead: ${data.nome} (${data.ddd}) — LOAD+ [fora do CRM]`,
+      html: buildEmailHtml(data, crm.error),
+    }).catch((e) => console.error('[capture-lead] e-mail falhou:', e))
+  } else {
+    return NextResponse.json({ error: 'Erro ao salvar lead.' }, { status: 502 })
+  }
+
+  return NextResponse.json({ success: true, crm: false })
 }
 
-// Atualiza qualificação do lead após responder o form da Escada
+// Enriquecimento: Instagram confirmado e/ou qualificação respondida (form da Escada)
 export async function PATCH(req: NextRequest) {
   try {
     const body = await req.json()
@@ -150,34 +159,36 @@ export async function PATCH(req: NextRequest) {
 
     const whatsappClean = data.whatsapp.replace(/\D/g, '')
     const tier = data.qualification_tier
-    const tierColor = TIER_COLOR[tier]
-    const tierLabel = TIER_LABEL[tier]
+    const tierColor = tier ? TIER_COLOR[tier] : ''
+    const tierLabel = tier ? TIER_LABEL[tier] : ''
 
-    const { error } = await supabase
-      .from('leads')
-      .update({
-        faturamento_answer: data.faturamento_answer,
-        dor_answer: data.dor_answer,
-        momento_answer: data.momento_answer,
-        qualification_score: data.qualification_score,
-        qualification_tier: data.qualification_tier,
-      })
-      .eq('whatsapp', whatsappClean)
+    const crm = await enrichCrmLead({
+      whatsapp: whatsappClean,
+      instagram: data.instagram
+        ? { username: data.instagram, followers: data.instagram_followers, verified: data.instagram_verified }
+        : undefined,
+      qualification: tier && data.qualification_score != null
+        ? {
+            score: data.qualification_score, tier, plan: data.recommended_plan,
+            answers: { faturamento: data.faturamento_answer ?? '', dor: data.dor_answer ?? '', momento: data.momento_answer ?? '' },
+          }
+        : undefined,
+    })
+    if (!crm.ok) console.warn('[capture-lead] enriquecimento no CRM não aplicado:', crm.error)
 
-    if (error) {
-      return NextResponse.json({ error: 'Erro ao atualizar lead.' }, { status: 500 })
+    // Qualificação gravada no CRM = sem e-mail. E-mail só se o CRM não recebeu (reserva).
+    if (!tier || crm.ok) return NextResponse.json({ success: true, crm: crm.ok })
+    const lead = {
+      nome: data.nome || 'Lead da LP',
+      whatsapp: whatsappClean,
+      ddd: whatsappClean.slice(0, 2),
+      instagram: data.instagram,
+      instagram_followers: data.instagram_followers,
     }
-
-    // Busca dados completos do lead para o e-mail
-    const { data: lead } = await supabase
-      .from('leads')
-      .select('nome, whatsapp, ddd, instagram, instagram_followers')
-      .eq('whatsapp', whatsappClean)
-      .single()
 
     const notifyEmail = process.env.NOTIFY_EMAIL
     const resendApiKey = process.env.RESEND_API_KEY
-    if (notifyEmail && resendApiKey && lead) {
+    if (notifyEmail && resendApiKey) {
       const whatsappLink = `https://wa.me/55${whatsappClean}`
       const faturamentoLabel: Record<string, string> = {
         'ate10k': 'Até R$30k', '10k-50k': 'R$30k – R$60k',
@@ -196,7 +207,7 @@ export async function PATCH(req: NextRequest) {
         'escala': 'Quero escalar com previsibilidade',
       }
 
-      resend.emails.send({
+      await resend.emails.send({
         from: process.env.RESEND_FROM_EMAIL ?? 'onboarding@resend.dev',
         to: notifyEmail,
         subject: `🎯 ${lead.nome} se qualificou — ${tierLabel} — LOAD+`,
@@ -247,15 +258,15 @@ export async function PATCH(req: NextRequest) {
           <table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #1f2937;border-radius:10px;overflow:hidden">
             <tr>
               <td style="padding:10px 16px;color:#9ca3af;font-size:13px;border-bottom:1px solid #1f2937;white-space:nowrap">Faturamento</td>
-              <td style="padding:10px 16px;color:#f3f4f6;font-size:13px;border-bottom:1px solid #1f2937">${faturamentoLabel[data.faturamento_answer] ?? data.faturamento_answer}</td>
+              <td style="padding:10px 16px;color:#f3f4f6;font-size:13px;border-bottom:1px solid #1f2937">${faturamentoLabel[data.faturamento_answer ?? ''] ?? data.faturamento_answer ?? '—'}</td>
             </tr>
             <tr>
               <td style="padding:10px 16px;color:#9ca3af;font-size:13px;border-bottom:1px solid #1f2937;white-space:nowrap">Desafio</td>
-              <td style="padding:10px 16px;color:#f3f4f6;font-size:13px;border-bottom:1px solid #1f2937">${dorLabel[data.dor_answer] ?? data.dor_answer}</td>
+              <td style="padding:10px 16px;color:#f3f4f6;font-size:13px;border-bottom:1px solid #1f2937">${dorLabel[data.dor_answer ?? ''] ?? data.dor_answer ?? '—'}</td>
             </tr>
             <tr>
               <td style="padding:10px 16px;color:#9ca3af;font-size:13px;white-space:nowrap">Momento</td>
-              <td style="padding:10px 16px;color:#f3f4f6;font-size:13px">${momentoLabel[data.momento_answer] ?? data.momento_answer}</td>
+              <td style="padding:10px 16px;color:#f3f4f6;font-size:13px">${momentoLabel[data.momento_answer ?? ''] ?? data.momento_answer ?? '—'}</td>
             </tr>
           </table>
         </td></tr>
@@ -279,7 +290,7 @@ export async function PATCH(req: NextRequest) {
       }).catch(() => {})
     }
 
-    return NextResponse.json({ success: true })
+    return NextResponse.json({ success: true, crm: crm.ok })
   } catch {
     return NextResponse.json({ error: 'Dados inválidos.' }, { status: 400 })
   }

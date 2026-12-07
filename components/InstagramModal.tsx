@@ -143,28 +143,23 @@ export function InstagramModal({
     setSaving(true)
 
     try {
+      // Lead já foi criado no CRM ao fechar o popup; aqui só enriquece com o Instagram
       await fetch('/api/capture-lead', {
-        method: 'POST',
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          nome: formData.nome,
           whatsapp: cleanPhone,
-          email: formData.email || undefined,
-          ddd,
+          nome: formData.nome,
           instagram: profile.username,
           instagram_followers: profile.followers_count,
           instagram_verified: profile.is_verified,
-          utm_source: utmSource,
-          utm_medium: utmMedium,
-          utm_campaign: utmCampaign,
         }),
       })
-      localStorage.setItem('loadmais_whatsapp', cleanPhone)
     } catch {
       // Non-blocking
     }
 
-    trackEvent('LeadCaptured', { ddd })
+    trackEvent('InstagramValidated', { ddd })
     onProfileConfirmed?.({
       username: profile.username,
       biography: profile.biography,

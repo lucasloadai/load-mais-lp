@@ -10,6 +10,7 @@ import { AgendarModal } from './AgendarModal'
 import { CountUp } from './CountUp'
 import QualificationForm from './QualificationForm'
 import { TIER_META, type QualificationResult, type QualificationAnswers } from '@/lib/leadScoring'
+import { loadLeadCache, saveLeadCache } from '@/lib/leadCache'
 
 const heroPhrases = ['da sua presença.', 'exclusivamente de você.', 'de improviso.']
 
@@ -199,7 +200,18 @@ const qualAgainst = [
   'Quem busca resultado sem processo, dados ou estratégia',
 ]
 
-const marqueeText = 'a sua última assessoria de marketing de performance'
+type InstagramProfileData = {
+  username: string
+  biography: string
+  followers_count: number
+  following_count: number
+  media_count: number
+  category: string | null
+  posts: { caption: string; likes: number; comments: number }[]
+  profile_pic_url: string | null
+}
+
+const marqueeText ='a sua última assessoria de marketing de performance'
 
 export function LandingPage() {
   const searchParams = useSearchParams()
@@ -212,30 +224,42 @@ export function LandingPage() {
   const [visible, setVisible] = useState(true)
   const [showEntryModal, setShowEntryModal] = useState(false)
   const [showAgendarModal, setShowAgendarModal] = useState(false)
-  const [leadName, setLeadName] = useState(() => {
-    if (typeof window === 'undefined') return ''
-    return localStorage.getItem('loadmais_nome') ?? ''
-  })
-  const [instagramProfile, setInstagramProfile] = useState<{
-    username: string
-    biography: string
-    followers_count: number
-    following_count: number
-    media_count: number
-    category: string | null
-    posts: { caption: string; likes: number; comments: number }[]
-    profile_pic_url: string | null
-  } | null>(null)
+  const [leadName, setLeadName] = useState('')
+  const [instagramProfile, setInstagramProfile] = useState<InstagramProfileData | null>(null)
   const [generatedCopy, setGeneratedCopy] = useState<string | null>(null)
   const [recommendedPlan, setRecommendedPlan] = useState<string | null>(null)
   const [qualification, setQualification] = useState<{ result: QualificationResult; answers: QualificationAnswers } | null>(null)
   const [qualificationDone, setQualificationDone] = useState(false)
+  const [cacheLoaded, setCacheLoaded] = useState(false)
 
   const firstName = leadName ? leadName.split(' ')[0] : ''
 
-  // Gerar copy personalizada via Claude quando perfil é confirmado
+  // Restaura o lead salvo no navegador (válido 7 dias) — sem chamar API nenhuma
   useEffect(() => {
-    if (!instagramProfile || !firstName) return
+    const cache = loadLeadCache()
+    if (cache) {
+      setLeadName(cache.nome)
+      if (cache.instagramProfile) setInstagramProfile(cache.instagramProfile as InstagramProfileData)
+      if (cache.generatedCopy) setGeneratedCopy(cache.generatedCopy)
+      if (cache.recommendedPlan) setRecommendedPlan(cache.recommendedPlan)
+      if (cache.qualification) {
+        setQualification(cache.qualification as { result: QualificationResult; answers: QualificationAnswers })
+        setQualificationDone(true)
+      }
+    }
+    setCacheLoaded(true)
+  }, [])
+
+  // Mantém o cache em dia conforme a personalização acontece
+  useEffect(() => {
+    if (!cacheLoaded || !leadName) return
+    saveLeadCache({ nome: leadName, instagramProfile, generatedCopy, recommendedPlan, qualification })
+  }, [cacheLoaded, leadName, instagramProfile, generatedCopy, recommendedPlan, qualification])
+
+  // Gerar copy personalizada via Claude quando perfil é confirmado
+  // (pula se a copy já veio do cache — evita gastar token de novo)
+  useEffect(() => {
+    if (!instagramProfile || !firstName || generatedCopy) return
     fetch('/api/generate-copy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -254,7 +278,7 @@ export function LandingPage() {
         if (data.recommendedPlan) setRecommendedPlan(data.recommendedPlan)
       })
       .catch(() => {})
-  }, [instagramProfile, firstName])
+  }, [instagramProfile, firstName, generatedCopy])
 
   // Phrase cycling
   useEffect(() => {
@@ -270,10 +294,10 @@ export function LandingPage() {
 
   // Entry modal after 2s (só se ainda não tem nome salvo)
   useEffect(() => {
-    if (leadName) return
+    if (!cacheLoaded || leadName) return
     const t = setTimeout(() => setShowEntryModal(true), 2000)
     return () => clearTimeout(t)
-  }, [leadName])
+  }, [cacheLoaded, leadName])
 
   const {
     form,
@@ -293,11 +317,37 @@ export function LandingPage() {
     if (nome?.length >= 2) {
       const trimmed = nome.trim()
       setLeadName(trimmed)
-      localStorage.setItem('loadmais_nome', trimmed)
+      // Lead novo: zera o cache e reinicia a contagem de 7 dias
+      saveLeadCache({ nome: trimmed }, true)
+      // Grava o lead no SuperCRM já aqui (antes do Instagram, que é opcional)
+      const whatsapp = extractCleanPhone(form.getValues('whatsapp') ?? '')
+      localStorage.setItem('loadmais_whatsapp', whatsapp)
+      fetch('/api/capture-lead', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nome: trimmed,
+          whatsapp,
+          ddd: whatsapp.slice(0, 2),
+          email: form.getValues('email') || undefined,
+          utm_source: utmSource,
+          utm_medium: utmMedium,
+          utm_campaign: utmCampaign,
+          utm_content: searchParams.get('utm_content') ?? undefined,
+          utm_term: searchParams.get('utm_term') ?? undefined,
+          fbclid: searchParams.get('fbclid') ?? undefined,
+          gclid: searchParams.get('gclid') ?? undefined,
+          landing_page: window.location.href.slice(0, 500),
+          referrer: document.referrer ? document.referrer.slice(0, 500) : undefined,
+        }),
+        keepalive: true,
+      }).catch(() => {})
+      trackEvent('LeadCaptured', { ddd: whatsapp.slice(0, 2) })
       setShowEntryModal(false)
       // Reseta dados do usuário anterior
       setInstagramProfile(null)
       setGeneratedCopy(null)
+      setRecommendedPlan(null)
       setQualification(null)
       setQualificationDone(false)
     }
@@ -762,12 +812,16 @@ export function LandingPage() {
                   setQualification({ result, answers })
                   setRecommendedPlan(result.planId)
                   setQualificationDone(true)
-                  // Salvar no Supabase via capture-lead update
+                  // Enriquece o lead no SuperCRM com a qualificação
                   fetch('/api/capture-lead', {
                     method: 'PATCH',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                       whatsapp: localStorage.getItem('loadmais_whatsapp') ?? '',
+                      nome: leadName || undefined,
+                      instagram: instagramProfile?.username,
+                      instagram_followers: instagramProfile?.followers_count,
+                      recommended_plan: result.planId,
                       faturamento_answer: answers.faturamento,
                       dor_answer: answers.dor,
                       momento_answer: answers.momento,
