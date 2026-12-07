@@ -54,7 +54,8 @@ export function sendLeadToCrm(lead: CrmLead): Promise<Result> {
     source: CRM_SOURCE,
     form_name: CRM_SOURCE,
     fonte: CRM_SOURCE,
-    utm_source: lead.utm_source,
+    // Sem UTM (orgânico, link direto, bio) → marca a própria LP, pra o CRM nunca mostrar origem vazia
+    utm_source: lead.utm_source || 'lp-loadmais',
     utm_medium: lead.utm_medium,
     utm_campaign: lead.utm_campaign,
     utm_content: lead.utm_content,
